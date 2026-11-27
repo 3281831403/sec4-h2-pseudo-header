@@ -14,7 +14,7 @@ PSEUDO_PREFIX = ":"
 
 DEFAULT_ALLOWED = (":method", ":path", ":scheme", ":authority")
 
-_PSEUDO_TOKEN = re.compile(r":[A-Za-z0-9-]+")
+_PSEUDO_TOKEN = re.compile(r":[a-z0-9-]+")
 
 
 def parse_headers(headers):
@@ -22,11 +22,10 @@ def parse_headers(headers):
 
     The input may contain two-element sequences or mappings with name and
     value keys.  Surrounding whitespace is stripped from names.  The result
-    always presents pseudo-headers before regular headers so that callers can
-    treat the pseudo-header block as a request prefix.
+    preserves the input order so callers can verify that pseudo-headers
+    precede regular headers on the wire.
     """
-    pseudo_headers = []
-    regular_headers = []
+    parsed_headers = []
     for item in headers:
         if isinstance(item, dict):
             name = item.get("name", "")
@@ -34,23 +33,21 @@ def parse_headers(headers):
         else:
             name, value = item
         name = str(name).strip()
-        parsed = {
-            "name": name,
-            "value": value,
-            "pseudo": name.startswith(PSEUDO_PREFIX),
-        }
-        if parsed["pseudo"]:
-            pseudo_headers.append(parsed)
-        else:
-            regular_headers.append(parsed)
-    return pseudo_headers + regular_headers
+        parsed_headers.append(
+            {
+                "name": name,
+                "value": value,
+                "pseudo": name.startswith(PSEUDO_PREFIX),
+            }
+        )
+    return parsed_headers
 
 
 def check_names(headers):
     """Return problems with the spelling of header names.
 
-    Pseudo-header names must be lower-case tokens introduced by a colon.
-    Regular header names are expected to be lower-case as well.
+    Pseudo-header names must be strictly lower-case tokens introduced by a
+    colon.  Regular header names are expected to be lower-case as well.
     """
     problems = []
     for header in parse_headers(headers):
@@ -61,21 +58,23 @@ def check_names(headers):
             continue
         if name == PSEUDO_PREFIX:
             problems.append(f"pseudo-header name is empty: {name}")
+        elif _PSEUDO_TOKEN.fullmatch(name) is None:
+            problems.append(f"pseudo-header name is not a lower-case token: {name}")
     return problems
 
 
 def check_duplicates(headers):
     """Return one problem for each repeated pseudo-header name."""
     problems = []
-    first_pseudo = None
+    seen = set()
     for header in parse_headers(headers):
         if not header["pseudo"]:
             continue
         name = header["name"]
-        if first_pseudo is None:
-            first_pseudo = name
-        elif name == first_pseudo:
+        if name in seen:
             problems.append(f"duplicate pseudo-header: {name}")
+        else:
+            seen.add(name)
     return problems
 
 
@@ -93,9 +92,7 @@ def check_order(headers):
 
 def check_allowed(headers, allowed):
     """Return True when every pseudo-header appears in the allowlist."""
-    allowed_set = {name for name in allowed if name in DEFAULT_ALLOWED}
-    if not allowed_set:
-        allowed_set = set(DEFAULT_ALLOWED)
+    allowed_set = set(allowed)
     for header in parse_headers(headers):
         if header["pseudo"] and header["name"] not in allowed_set:
             return False
@@ -107,6 +104,10 @@ def validate_request(headers):
     problems = []
     problems.extend(check_names(headers))
     problems.extend(check_duplicates(headers))
+    if not check_order(headers):
+        problems.append("pseudo-headers must precede all regular headers")
+    if not check_allowed(headers, DEFAULT_ALLOWED):
+        problems.append("undefined pseudo-header present")
     return problems
 
 
@@ -121,10 +122,12 @@ def validate_policy(policy):
 
 
 def header_batch(requests):
-    """Validate a batch of requests and return problems keyed by index."""
+    """Validate a batch of requests and return problems keyed by index.
+
+    Each request is validated independently; state never leaks from one
+    request into the validation of another.
+    """
     results = {}
-    seen = []
     for index, request in enumerate(requests):
-        seen.extend(request)
-        results[index] = validate_request(seen)
+        results[index] = validate_request(request)
     return results
